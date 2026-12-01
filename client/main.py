@@ -68,10 +68,11 @@ class Client:
         send_message(self.connection, message)
         return receive_message(self.connection)
 
-    def send_file(self, path: Path, size: int) -> None:
-        """Send exactly `size` bytes of a file as data frames."""
-        sent = 0
+    def send_file(self, path: Path, size: int, offset: int = 0) -> None:
+        """Send the bytes of a file from `offset` up to `size` as data frames."""
+        sent = offset
         with path.open("rb") as file:
+            file.seek(offset)
             while sent < size:
                 chunk = file.read(min(MAX_CHUNK_SIZE, size - sent))
                 if not chunk:
@@ -163,15 +164,19 @@ def cmd_upload(client: Client, term: Terminal) -> None:
         term.write(response["response"])
         return
 
-    client.send_file(local_path, size)
+    offset = response.get("offset", 0)  # Bytes the server already has from before
+    client.send_file(local_path, size, offset)
     response = receive_message(client.connection)
 
+    resumed = f", resumed from byte {offset}" if offset else ""
     if response["status"] != "OK":
         term.write(response["response"])
     elif response.get("sha256") != checksum:
         term.write("Server checksum does not match; the upload may be corrupt.")
     else:
-        term.write(f"Uploaded {local_path.name} ({size} bytes), SHA-256 verified.")
+        term.write(
+            f"Uploaded {local_path.name} ({size} bytes{resumed}), SHA-256 verified."
+        )
 
 
 def download_destination(answer: str, name: str) -> Path:
@@ -188,22 +193,30 @@ def download_destination(answer: str, name: str) -> Path:
 
 def cmd_download(client: Client, term: Terminal) -> None:
     name = term.ask("File name to download: ").strip()
-    response = client.request({"command": "DOWNLOAD", "name": name})
+    default = download_destination("", name)
+    destination = download_destination(term.ask(f"Save as [{default}]: "), name)
+    part_path = destination.with_name(destination.name + ".part")
+
+    # Ask for the rest of the file: the server resumes from the bytes we already have.
+    have = part_path.stat().st_size if part_path.is_file() else 0
+    response = client.request({"command": "DOWNLOAD", "name": name, "offset": have})
     if response["status"] != "READY":
         term.write(response["response"])
         return
 
     size = response["size"]
     expected = response["sha256"]
-    default = download_destination("", name)
-    destination = download_destination(term.ask(f"Save as [{default}]: "), name)
+    offset = response.get("offset", 0)  # 0 if the server decided to start over
     destination.parent.mkdir(parents=True, exist_ok=True)
-    part_path = destination.with_name(destination.name + ".part")
 
     digest = hashlib.sha256()
-    received = 0
     try:
-        with part_path.open("wb") as part:
+        if offset:
+            with part_path.open("rb") as existing:
+                for chunk in iter(lambda: existing.read(MAX_CHUNK_SIZE), b""):
+                    digest.update(chunk)
+        received = offset
+        with part_path.open("ab" if offset else "wb") as part:
             while received < size:
                 chunk = receive_bytes(client.connection)
                 if not chunk or received + len(chunk) > size:
@@ -211,6 +224,8 @@ def cmd_download(client: Client, term: Terminal) -> None:
                 part.write(chunk)
                 digest.update(chunk)
                 received += len(chunk)
+    except OSError:
+        raise  # Connection problem: keep the partial file for a later resume
     except BaseException:
         part_path.unlink(missing_ok=True)
         raise
@@ -225,7 +240,10 @@ def cmd_download(client: Client, term: Terminal) -> None:
     os.replace(part_path, destination)
     send_message(client.connection, {"status": "OK"})
     receive_message(client.connection)
-    term.write(f"Downloaded {name} ({size} bytes) to {destination}, SHA-256 verified.")
+    resumed = f", resumed from byte {offset}" if offset else ""
+    term.write(
+        f"Downloaded {name} ({size} bytes{resumed}) to {destination}, SHA-256 verified."
+    )
 
 
 def cmd_delete(client: Client, term: Terminal) -> None:

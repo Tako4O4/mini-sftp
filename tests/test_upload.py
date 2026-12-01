@@ -199,7 +199,7 @@ def test_protocol_violation_removes_partial_file(alice):
     assert not (_files_dir(alice) / "short.txt").exists()
 
 
-def test_disconnect_mid_upload_removes_partial_file(alice):
+def test_disconnect_mid_upload_keeps_partial_file_for_resume(alice):
     sock, thread, errors = _start_server(alice)
     _login(sock)
 
@@ -209,7 +209,7 @@ def test_disconnect_mid_upload_removes_partial_file(alice):
 
     errors = _finish(sock, thread, errors)
     assert len(errors) == 1 and isinstance(errors[0], ConnectionError)
-    assert not (_files_dir(alice) / "cut.txt.part").exists()
+    assert (_files_dir(alice) / "cut.txt.part").read_bytes() == b"x" * 10
     assert not (_files_dir(alice) / "cut.txt").exists()
 
 

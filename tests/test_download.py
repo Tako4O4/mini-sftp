@@ -194,9 +194,9 @@ def test_file_removed_after_header_drops_connection(alice, monkeypatch):
     # Remove the file at the exact point between the header and the data.
     real_send = server_main.send_file_data
 
-    def remove_then_send(connection, file_path, size):
+    def remove_then_send(connection, file_path, size, offset=0):
         file_path.unlink()
-        return real_send(connection, file_path, size)
+        return real_send(connection, file_path, size, offset)
 
     monkeypatch.setattr(server_main, "send_file_data", remove_then_send)
     sock, thread, errors = _start_server(alice)
