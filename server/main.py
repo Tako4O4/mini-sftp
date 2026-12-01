@@ -15,6 +15,7 @@ from server.storage import (
     discard_upload_data,
     find_user_file,
     list_files,
+    partial_size,
     receive_upload,
     release_quota,
     reserve_quota,
@@ -130,24 +131,42 @@ def handle_upload_header(message: dict, session: Session, db_path) -> dict:
         check_quota(directory, name, size)
     except ValueError as error:
         return {"status": "ERROR", "response": str(error)}
-    return {"status": "READY", "response": "Send the file data"}
+
+    # Bytes an earlier, interrupted attempt already stored. The client resumes
+    # from here. A partial file longer than the upload is useless: start over.
+    offset = partial_size(directory, name)
+    if offset > size:
+        offset = 0
+    return {"status": "READY", "response": "Send the file data", "offset": offset}
 
 
-def finish_upload(connection: socket.socket, session: Session, request, db_path):
-    """Receive the file data for an UPLOAD that was accepted with READY."""
+def finish_upload(
+    connection: socket.socket, session: Session, request, db_path, offset: int = 0
+):
+    """Receive the rest of an UPLOAD that was accepted with READY at `offset`."""
     name, size, digest = validate_upload_request(request)
     directory = user_files_dir(db_path, session.username, create=True)
+    remaining = size - offset  # Bytes the client is about to send
+
+    if offset and partial_size(directory, name) != offset:
+        # Another upload changed the unfinished file since READY. The client's
+        # data no longer matches, so refuse it and let the client retry.
+        discard_upload_data(connection, remaining)
+        return {
+            "status": "ERROR",
+            "response": "The unfinished upload changed; please retry",
+        }
 
     try:
         reserve_quota(directory, name, size)
     except QuotaExceeded as error:
         # The client has already started sending data. Read it so the
         # connection stays in step, then refuse.
-        discard_upload_data(connection, size)
+        discard_upload_data(connection, remaining)
         return {"status": "ERROR", "response": str(error)}
 
     try:
-        return receive_upload(connection, directory, name, size, digest)
+        return receive_upload(connection, directory, name, size, digest, offset)
     finally:
         release_quota(directory, size)
 
@@ -176,11 +195,17 @@ def handle_download_header(message: dict, session: Session, db_path) -> dict:
         return {"status": "ERROR", "response": str(error)}
 
     size, digest = describe_file(path)
+    offset = message.get("offset", 0)  # Bytes the client already has
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        return {"status": "ERROR", "response": "offset must be a non-negative integer"}
+    if offset > size:
+        offset = 0  # The client's copy is longer than the file: start over
     return {
         "status": "READY",
         "response": "Sending file data",
         "size": size,
         "sha256": digest,
+        "offset": offset,
     }
 
 
@@ -190,7 +215,7 @@ def finish_download(
     """Send the file data for a DOWNLOAD, then record the client's verdict."""
     name = request["name"]
     path = find_user_file(user_files_dir(db_path, session.username), name)
-    send_file_data(connection, path, header["size"])
+    send_file_data(connection, path, header["size"], header["offset"])
 
     verdict = receive_message(connection)  # Client's SHA-256 check result
     if verdict.get("status") == "OK":
@@ -364,7 +389,9 @@ def handle_client(connection: socket.socket, db_path=DEFAULT_DB, address=None) -
                 header = response
                 send_message(connection, header)  # Data frames follow this reply
                 if command == "UPLOAD":
-                    response = finish_upload(connection, session, request, db_path)
+                    response = finish_upload(
+                        connection, session, request, db_path, header["offset"]
+                    )
                 else:
                     response = finish_download(
                         connection, session, request, db_path, header

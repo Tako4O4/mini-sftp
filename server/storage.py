@@ -66,19 +66,39 @@ def list_files(directory: Path) -> dict:
     return {"status": "OK", "files": files}
 
 
+def partial_path(directory: Path, name: str) -> Path:
+    """Where an unfinished upload of `name` is kept."""
+    return directory / (name + PARTIAL_SUFFIX)
+
+
+def partial_size(directory: Path, name: str) -> int:
+    """Bytes already received for an unfinished upload of `name`, or 0."""
+    path = partial_path(directory, name)
+    if path.is_file() and not path.is_symlink():
+        return path.stat().st_size
+    return 0
+
+
 def stored_bytes(directory: Path) -> int:
-    """Total size of a user's finished files."""
-    return sum(size for _, size in iter_regular_files(directory))
+    """Bytes a user is using: finished files plus unfinished uploads."""
+    total = 0
+    for path in directory.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        total += path.stat().st_size
+    return total
 
 
 def _would_exceed_quota(directory: Path, name: str, size: int) -> bool:
-    """True if storing `name` with `size` bytes would pass USER_QUOTA_BYTES.
+    """True if storing `name` in full (`size` bytes) would pass USER_QUOTA_BYTES.
 
-    Caller must hold _quota_lock. Overwriting a file only adds the size difference.
-    Bytes reserved by other uploads in progress count as used.
+    Caller must hold _quota_lock. The finished file and any unfinished upload of
+    `name` are replaced, so their bytes are not counted twice. Bytes reserved by
+    other uploads in progress count as used.
     """
     path = directory / name
     replaced = path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+    replaced += partial_size(directory, name)
     used = stored_bytes(directory) + _reserved_bytes.get(str(directory.resolve()), 0)
     return used - replaced + size > USER_QUOTA_BYTES
 
@@ -157,26 +177,43 @@ def validate_upload_request(request: dict) -> tuple[str, int, str]:
     return name, size, digest
 
 
+def _hash_prefix(path: Path, length: int, digest) -> None:
+    """Feed the first `length` bytes of a file into `digest`."""
+    remaining = length
+    with path.open("rb") as file:
+        while remaining > 0:
+            chunk = file.read(min(MAX_CHUNK_SIZE, remaining))
+            if not chunk:
+                raise ValueError("Unfinished upload changed")
+            digest.update(chunk)
+            remaining -= len(chunk)
+
+
 def receive_upload(
     connection: socket.socket,
     directory: Path,
     name: str,
     size: int,
     expected_sha256: str,
+    offset: int = 0,
 ) -> dict:
-    """Receive exactly `size` bytes into `<name>.part`, verify, then rename.
+    """Receive the rest of an upload into `<name>.part`, verify, then rename.
 
-    A checksum mismatch discards the data and returns an error, and the
-    connection stays usable. A broken or interrupted transfer removes the
-    partial file and raises, which closes the connection.
+    `offset` bytes are already in the partial file from an earlier attempt, so
+    only the remaining bytes are received. A checksum mismatch discards the data
+    and returns an error, and the connection stays usable. A protocol error
+    removes the partial file and raises. A lost connection keeps the partial
+    file, so the upload can resume later.
     """
     final_path = directory / name
-    part_path = directory / (name + PARTIAL_SUFFIX)
+    part_path = partial_path(directory, name)
     digest = hashlib.sha256()
-    received = 0
+    received = offset
 
     try:
-        with part_path.open("wb") as part:
+        if offset:
+            _hash_prefix(part_path, offset, digest)
+        with part_path.open("ab" if offset else "wb") as part:
             while received < size:
                 chunk = receive_bytes(connection)
                 if not chunk or received + len(chunk) > size:
@@ -184,6 +221,8 @@ def receive_upload(
                 part.write(chunk)
                 digest.update(chunk)
                 received += len(chunk)
+    except OSError:
+        raise  # Connection problem: keep the partial file for a later resume
     except BaseException:
         part_path.unlink(missing_ok=True)
         raise
@@ -225,10 +264,13 @@ def describe_file(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def send_file_data(connection: socket.socket, path: Path, size: int) -> None:
-    """Send exactly `size` bytes of a file as data frames."""
-    sent = 0
+def send_file_data(
+    connection: socket.socket, path: Path, size: int, offset: int = 0
+) -> None:
+    """Send the bytes of a file from `offset` up to `size` as data frames."""
+    sent = offset
     with path.open("rb") as file:
+        file.seek(offset)
         while sent < size:
             chunk = file.read(min(MAX_CHUNK_SIZE, size - sent))
             if not chunk:
