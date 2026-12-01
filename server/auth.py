@@ -34,6 +34,15 @@ def hash_password(password: str, salt: bytes) -> bytes:
     )
 
 
+def list_usernames(db_path: Path = DEFAULT_DB) -> list[str]:
+    """All registered usernames, sorted."""
+    initialize_database(db_path)
+
+    with sqlite3.connect(db_path) as db:
+        rows = db.execute("SELECT username FROM users ORDER BY username").fetchall()
+    return [row[0] for row in rows]
+
+
 def initialize_database(db_path: Path = DEFAULT_DB) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
 

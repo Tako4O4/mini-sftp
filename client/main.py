@@ -28,6 +28,7 @@ HELP_TEXT = """Commands:
   LIST      list your files (only when logged in)
   UPLOAD    send a local file to your account (only when logged in)
   DOWNLOAD  fetch one of your files and save it locally (only when logged in)
+  DELETE    delete one of your files (only when logged in)
   HELP      show this list
   EXIT      close the client"""
 
@@ -203,6 +204,12 @@ def cmd_download(client: Client, term: Terminal) -> None:
     term.write(f"Downloaded {name} ({size} bytes) to {destination}, SHA-256 verified.")
 
 
+def cmd_delete(client: Client, term: Terminal) -> None:
+    name = term.ask("File name to delete: ").strip()
+    response = client.request({"command": "DELETE", "name": name})
+    term.write(response["response"])
+
+
 COMMANDS = {
     "PING": cmd_ping,
     "LOGIN": cmd_login,
@@ -211,6 +218,7 @@ COMMANDS = {
     "LIST": cmd_list,
     "UPLOAD": cmd_upload,
     "DOWNLOAD": cmd_download,
+    "DELETE": cmd_delete,
 }
 
 
