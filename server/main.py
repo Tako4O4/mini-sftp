@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from threading import Thread
 
 from server.auth import DEFAULT_DB, create_user, verify_password
+from server.console import run_console
 from server.ratelimit import LoginLimiter
 from server.storage import (
+    delete_user_file,
     describe_file,
     find_user_file,
     list_files,
@@ -126,6 +128,18 @@ def finish_upload(connection: socket.socket, session: Session, request, db_path)
     return receive_upload(connection, directory, name, size, digest)
 
 
+def handle_delete(message: dict, session: Session, db_path) -> dict:
+    """Delete one of the logged-in user's own files."""
+    name = message.get("name")
+    try:
+        delete_user_file(user_files_dir(db_path, session.username), name)
+    except FileNotFoundError:
+        return {"status": "ERROR", "response": "No such file"}
+    except ValueError as error:
+        return {"status": "ERROR", "response": str(error)}
+    return {"status": "OK", "response": f"Deleted '{name}'"}
+
+
 def handle_download_header(message: dict, session: Session, db_path) -> dict:
     """Check a DOWNLOAD request and describe the file. READY means data follows."""
     try:
@@ -197,6 +211,9 @@ def handle_command(
     if command == "DOWNLOAD":
         return handle_download_header(message, session, db_path)
 
+    if command == "DELETE":
+        return handle_delete(message, session, db_path)
+
     if command == "PING":
         return {"status": "OK", "response": "PONG"}
 
@@ -237,8 +254,18 @@ def log_name(value) -> str:
     return repr(value)
 
 
-KNOWN_COMMANDS = {"DOWNLOAD", "LIST", "LOGIN", "LOGOUT", "PING", "REGISTER", "UPLOAD"}
+KNOWN_COMMANDS = {
+    "DELETE",
+    "DOWNLOAD",
+    "LIST",
+    "LOGIN",
+    "LOGOUT",
+    "PING",
+    "REGISTER",
+    "UPLOAD",
+}
 DATA_COMMANDS = ("UPLOAD", "DOWNLOAD")  # Commands followed by raw file data
+FILE_COMMANDS = ("UPLOAD", "DOWNLOAD", "DELETE")  # Commands that name a file
 
 
 def command_for_log(request: dict) -> str:
@@ -254,7 +281,7 @@ def command_detail(request: dict) -> str:
     command = request.get("command")
     if command in ("LOGIN", "REGISTER"):
         return f" for user {log_name(request.get('username'))}"
-    if command in DATA_COMMANDS:
+    if command in FILE_COMMANDS:
         return f" file {log_name(request.get('name'))}"
     return ""
 
@@ -332,6 +359,10 @@ def serve(server: socket.socket, tls_context: ssl.SSLContext) -> None:
 
 def main() -> None:
     tls_context = create_server_context()
+
+    # The operator console runs beside the accept loop. Closing it with `exit`
+    # does not stop the server; Ctrl-C does.
+    Thread(target=run_console, daemon=True).start()
 
     with socket.create_server((HOST, PORT)) as server:
         print(f"Secure server listening on {HOST}:{PORT}", flush=True)

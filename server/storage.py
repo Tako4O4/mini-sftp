@@ -28,22 +28,36 @@ def user_files_dir(db_path, username: str, create: bool = False) -> Path:
     return directory
 
 
-def list_files(directory: Path) -> dict:
-    """List regular files in a directory, sorted by name, as a response dict."""
-    files = []
+def iter_regular_files(directory: Path):
+    """Yield (name, size) for regular files, sorted by name.
+
+    Symlinks, subdirectories and unfinished uploads are skipped.
+    """
     for path in sorted(directory.iterdir()):
         if path.name.endswith(PARTIAL_SUFFIX) or path.is_symlink():
             continue
         if not path.is_file():
             continue
+        yield path.name, path.stat().st_size
+
+
+def list_files(directory: Path) -> dict:
+    """List a user's files as a response dict, capped at MAX_LIST_ENTRIES."""
+    files = []
+    for name, size in iter_regular_files(directory):
         if len(files) >= MAX_LIST_ENTRIES:
             return {
                 "status": "ERROR",
                 "response": f"Too many files to list (limit {MAX_LIST_ENTRIES})",
             }
-        files.append({"name": path.name, "size": path.stat().st_size})
+        files.append({"name": name, "size": size})
 
     return {"status": "OK", "files": files}
+
+
+def delete_user_file(directory: Path, name) -> None:
+    """Delete one of a user's regular files. Raises FileNotFoundError if absent."""
+    find_user_file(directory, name).unlink()
 
 
 def validate_filename(name) -> None:
