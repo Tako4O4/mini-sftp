@@ -4,9 +4,8 @@ import stat
 import time
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CERT_FILE = PROJECT_ROOT / "certs" / "server.crt"
-KEY_FILE = PROJECT_ROOT / "certs" / "server.key"
+from shared.config import CERT_FILE, KEY_FILE
+
 CERT_WARNING_DAYS = 30  # Warn this long before the certificate expires
 SECONDS_PER_DAY = 24 * 60 * 60
 

@@ -32,7 +32,7 @@ def receive_exactly(connection: socket.socket, size: int) -> bytes:
 
         data.extend(chunk)
 
-    return data
+    return bytes(data)
 
 
 def send_message(connection: socket.socket, message: dict) -> None:
@@ -48,8 +48,8 @@ def send_message(connection: socket.socket, message: dict) -> None:
 
 def receive_message(connection: socket.socket) -> dict:
     """Receive and decode a length-prefixed JSON message."""
-    heeader = receive_exactly(connection, HEADER_SIZE)
-    (length,) = struct.unpack("!I", heeader)
+    header = receive_exactly(connection, HEADER_SIZE)
+    (length,) = struct.unpack("!I", header)
 
     if length > MAX_MESSAGE_SIZE:
         raise ValueError("Received message exceeds maximum allowed size")

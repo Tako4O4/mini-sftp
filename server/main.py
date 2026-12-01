@@ -18,17 +18,15 @@ from server.storage import (
     partial_size,
     receive_upload,
     release_quota,
+    remove_stale_partials,
     reserve_quota,
     send_file_data,
     user_files_dir,
     validate_upload_request,
 )
+from shared.config import HOST, IDLE_TIMEOUT, PORT
 from shared.protocol import receive_message, send_message, wait_for_data
 from shared.tls import certificate_warnings, create_server_context
-
-HOST = "127.0.0.1"
-PORT = 5000
-IDLE_TIMEOUT = 300  # Seconds a connection may sit idle before the server drops it
 
 # Commands that may run before login. Every other command needs a logged-in session.
 PUBLIC_COMMANDS = {"LOGIN", "PING", "REGISTER"}
@@ -75,6 +73,8 @@ def handle_login(
         return {"status": "ERROR", "response": "Invalid username or password"}
 
     limiter.record_success(username)
+    # Forget unfinished uploads nobody has continued for a week.
+    remove_stale_partials(user_files_dir(db_path, username))
     session.username = username
     return {"status": "OK", "response": f"Logged in as {username}"}
 

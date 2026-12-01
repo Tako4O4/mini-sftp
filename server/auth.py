@@ -6,8 +6,10 @@ import re
 import secrets
 import sqlite3
 from pathlib import Path
+from threading import Lock
 
-DEFAULT_DB = Path("data/users.db")
+from shared.config import DEFAULT_DB
+
 USERNAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,31}")
 
 SCRYPT_N = 2**14
@@ -43,25 +45,35 @@ def list_usernames(db_path: Path = DEFAULT_DB) -> list[str]:
     return [row[0] for row in rows]
 
 
-def initialize_database(db_path: Path = DEFAULT_DB) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+_initialized_databases: set[Path] = set()
+_initialize_lock = Lock()
 
-    with sqlite3.connect(db_path) as db:
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                salt BLOB NOT NULL,
-                password_hash BLOB NOT NULL
+
+def initialize_database(db_path: Path = DEFAULT_DB) -> None:
+    """Create the users table if needed. Runs once per database file."""
+    key = Path(db_path).resolve()
+    with _initialize_lock:
+        if key in _initialized_databases and key.exists():
+            return
+
+        key.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(key) as db:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL
+                )
+                """
             )
-            """
-        )
+        _initialized_databases.add(key)
 
 
 def create_user(username: str, password: str, db_path: Path = DEFAULT_DB) -> None:
     if not USERNAME_PATTERN.fullmatch(username):
-        raise ValueError("Invalid username (pattern missmatch)")
+        raise ValueError("Invalid username (pattern mismatch)")
 
     validate_password(password)
     initialize_database(db_path)

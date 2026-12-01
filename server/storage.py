@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import threading
+import time
 from pathlib import Path
 
 from server.auth import USERNAME_PATTERN
@@ -12,6 +13,7 @@ from shared.protocol import MAX_CHUNK_SIZE, receive_bytes, send_bytes
 
 FILES_DIR_NAME = "files"  # Stored next to the user database: data/files/<username>/
 PARTIAL_SUFFIX = ".part"  # Unfinished uploads; hidden from LIST
+PARTIAL_MAX_AGE = 7 * 24 * 60 * 60  # Seconds an unfinished upload is kept
 MAX_LIST_ENTRIES = 1000  # Keeps a LIST response well under the 1 MB message limit
 MAX_FILENAME_LENGTH = 255
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB per file
@@ -66,9 +68,28 @@ def list_files(directory: Path) -> dict:
     return {"status": "OK", "files": files}
 
 
+def _confined(directory: Path, filename: str) -> Path:
+    """Path of `filename` directly inside `directory`, or ValueError if it escapes.
+
+    Symlinks are resolved first, so a link that points outside the directory is
+    refused as well.
+    """
+    base = directory.resolve()
+    if (base / filename).resolve().parent != base:
+        raise ValueError("Invalid file name")
+    return base / filename
+
+
+def user_path(directory: Path, name) -> Path:
+    """Path of a user's file `name`, after checking the name and the location."""
+    validate_filename(name)
+    return _confined(directory, name)
+
+
 def partial_path(directory: Path, name: str) -> Path:
     """Where an unfinished upload of `name` is kept."""
-    return directory / (name + PARTIAL_SUFFIX)
+    validate_filename(name)
+    return _confined(directory, name + PARTIAL_SUFFIX)
 
 
 def partial_size(directory: Path, name: str) -> int:
@@ -77,6 +98,24 @@ def partial_size(directory: Path, name: str) -> int:
     if path.is_file() and not path.is_symlink():
         return path.stat().st_size
     return 0
+
+
+def remove_stale_partials(directory: Path, max_age: float = PARTIAL_MAX_AGE) -> int:
+    """Delete unfinished uploads not written to for `max_age` seconds.
+
+    Returns how many were removed.
+    """
+    if not directory.is_dir():
+        return 0
+    cutoff = time.time() - max_age
+    removed = 0
+    for path in directory.iterdir():
+        if not path.name.endswith(PARTIAL_SUFFIX) or path.is_symlink():
+            continue
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def stored_bytes(directory: Path) -> int:
@@ -96,7 +135,7 @@ def _would_exceed_quota(directory: Path, name: str, size: int) -> bool:
     `name` are replaced, so their bytes are not counted twice. Bytes reserved by
     other uploads in progress count as used.
     """
-    path = directory / name
+    path = user_path(directory, name)
     replaced = path.stat().st_size if path.is_file() and not path.is_symlink() else 0
     replaced += partial_size(directory, name)
     used = stored_bytes(directory) + _reserved_bytes.get(str(directory.resolve()), 0)
@@ -205,7 +244,7 @@ def receive_upload(
     removes the partial file and raises. A lost connection keeps the partial
     file, so the upload can resume later.
     """
-    final_path = directory / name
+    final_path = user_path(directory, name)
     part_path = partial_path(directory, name)
     digest = hashlib.sha256()
     received = offset
@@ -247,8 +286,10 @@ def receive_upload(
 def find_user_file(directory: Path, name) -> Path:
     """Return the path of a file to download. Only plain regular files qualify."""
     validate_filename(name)
-    path = directory / name
-    if path.is_symlink() or not path.is_file():
+    if (directory / name).is_symlink():
+        raise FileNotFoundError(name)  # Symlinks are never served or deleted
+    path = user_path(directory, name)
+    if not path.is_file():
         raise FileNotFoundError(name)
     return path
 

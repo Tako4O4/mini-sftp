@@ -7,6 +7,13 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import Event, Lock, Thread
 
+from shared.config import (
+    DOWNLOAD_DIR_NAME,
+    HOST,
+    PORT,
+    REQUEST_TIMEOUT,
+    SERVER_NAME,
+)
 from shared.protocol import (
     MAX_CHUNK_SIZE,
     receive_bytes,
@@ -16,12 +23,6 @@ from shared.protocol import (
     wait_for_data,
 )
 from shared.tls import create_client_context
-
-HOST = "127.0.0.1"
-PORT = 5000
-SERVER_NAME = "localhost"
-REQUEST_TIMEOUT = 10
-DOWNLOAD_DIR_NAME = "mini-sftp_downloads"  # Where downloaded files are saved
 
 HELP_TEXT = """Commands:
   PING      check that the server responds
