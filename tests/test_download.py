@@ -234,3 +234,36 @@ def test_terminal_download_saves_verified_file(alice, tmp_path):
     assert destination.read_bytes() == b"quarterly numbers"
     assert not destination.with_name("saved.txt.part").exists()
     assert any("SHA-256 verified" in line for line in output)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("", "mini-sftp_downloads/report.txt"),  # Enter: default folder
+        ("renamed.txt", "mini-sftp_downloads/renamed.txt"),  # bare name: default folder
+        ("sub/custom.txt", "sub/custom.txt"),  # typed folder: used as given
+    ],
+)
+def test_terminal_download_location(alice, tmp_path, monkeypatch, answer, expected):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    _files_dir(alice).mkdir(parents=True)
+    (_files_dir(alice) / "report.txt").write_bytes(b"quarterly numbers")
+
+    client_side, server_side = socket.socketpair()
+    thread = Thread(target=handle_client, args=(server_side, alice), daemon=True)
+    thread.start()
+
+    lines = iter(["LOGIN", "Alice", "DOWNLOAD", "report.txt", answer, "EXIT"])
+    term = Terminal(
+        ask=lambda prompt: next(lines),
+        ask_password=lambda prompt: "correct-password",
+        write=lambda text: None,
+    )
+    with client_side:
+        client_side.settimeout(3)
+        run_terminal(Client(client_side), term)
+    thread.join(timeout=5)
+
+    assert (tmp_path / expected).read_bytes() == b"quarterly numbers"
+    assert not (tmp_path / "report.txt").exists()  # nothing saved in the working folder

@@ -5,6 +5,7 @@ import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 from shared.protocol import (
     MAX_CHUNK_SIZE,
@@ -12,6 +13,7 @@ from shared.protocol import (
     receive_message,
     send_bytes,
     send_message,
+    wait_for_data,
 )
 from shared.tls import create_client_context
 
@@ -19,6 +21,7 @@ HOST = "127.0.0.1"
 PORT = 5000
 SERVER_NAME = "localhost"
 REQUEST_TIMEOUT = 10
+DOWNLOAD_DIR_NAME = "mini-sftp_downloads"  # Where downloaded files are saved
 
 HELP_TEXT = """Commands:
   PING      check that the server responds
@@ -27,7 +30,7 @@ HELP_TEXT = """Commands:
   LOGOUT    end the current login
   LIST      list your files (only when logged in)
   UPLOAD    send a local file to your account (only when logged in)
-  DOWNLOAD  fetch one of your files and save it locally (only when logged in)
+  DOWNLOAD  fetch one of your files into mini-sftp_downloads/ (only when logged in)
   DELETE    delete one of your files (only when logged in)
   HELP      show this list
   EXIT      close the client"""
@@ -53,6 +56,13 @@ class Client:
     def __init__(self, connection: socket.socket) -> None:
         self.connection = connection
         self.username: str | None = None
+        self.disconnected = False  # Set when the server has gone away
+        self.done = Event()  # Set when the terminal session ends
+        self._lock = Lock()  # Held while a command talks to the server
+
+    def exclusive(self) -> Lock:
+        """Hold while a command uses the connection, so the watcher stays out."""
+        return self._lock
 
     def request(self, message: dict) -> dict:
         send_message(self.connection, message)
@@ -164,6 +174,18 @@ def cmd_upload(client: Client, term: Terminal) -> None:
         term.write(f"Uploaded {local_path.name} ({size} bytes), SHA-256 verified.")
 
 
+def download_destination(answer: str, name: str) -> Path:
+    """Where a download is saved.
+
+    A bare file name goes into DOWNLOAD_DIR_NAME. A typed path that includes a
+    folder is used as given, so the user can still choose another location.
+    """
+    chosen = answer.strip() or name
+    if Path(chosen).name == chosen:
+        return Path(DOWNLOAD_DIR_NAME) / chosen
+    return Path(chosen)
+
+
 def cmd_download(client: Client, term: Terminal) -> None:
     name = term.ask("File name to download: ").strip()
     response = client.request({"command": "DOWNLOAD", "name": name})
@@ -173,7 +195,9 @@ def cmd_download(client: Client, term: Terminal) -> None:
 
     size = response["size"]
     expected = response["sha256"]
-    destination = Path(term.ask(f"Save as [{name}]: ").strip() or name)
+    default = download_destination("", name)
+    destination = download_destination(term.ask(f"Save as [{default}]: "), name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     part_path = destination.with_name(destination.name + ".part")
 
     digest = hashlib.sha256()
@@ -222,15 +246,62 @@ COMMANDS = {
 }
 
 
-def run_terminal(client: Client, term: Terminal) -> int:
-    """Read commands until EXIT, end of input, or the connection is lost."""
-    term.write("Connected securely. Type HELP for a list of commands.")
+def _read_disconnect_reason(sock: socket.socket) -> str:
+    """Read the server's last message, or describe the closed connection."""
+    try:
+        message = receive_message(sock)
+    except (ConnectionError, OSError, ValueError):
+        return "Server closed the connection."
+    return message.get("response") or "Server closed the connection."
 
+
+def watch_for_disconnect(client: Client, term: Terminal) -> None:
+    """Notice when the server goes away while the user is idle at the prompt.
+
+    Reads the connection only when no command holds client.exclusive(), so it
+    never takes a response that belongs to a request. Any data it finds while
+    idle is unsolicited: a SHUTDOWN notice, or the server closing the connection.
+    """
+    sock = client.connection
+    while not client.done.is_set():
+        try:
+            if not wait_for_data(sock, 0.5):
+                continue
+            with client.exclusive():
+                if client.done.is_set():
+                    return
+                if not wait_for_data(sock, 0):
+                    continue  # Data was consumed while we waited for the lock
+                reason = _read_disconnect_reason(sock)
+        except (OSError, ValueError):
+            return  # Socket closed locally, so nothing left to watch
+
+        client.disconnected = True
+        term.write(f"\n{reason} Press Enter to exit.")
+        return
+
+
+def run_terminal(client: Client, term: Terminal) -> int:
+    """Run the command loop, with a watcher that reports a server shutdown."""
+    term.write("Connected securely. Type HELP for a list of commands.")
+    Thread(target=watch_for_disconnect, args=(client, term), daemon=True).start()
+    try:
+        return _command_loop(client, term)
+    finally:
+        client.done.set()
+
+
+def _command_loop(client: Client, term: Terminal) -> int:
+    """Read commands until EXIT, end of input, or the connection is lost."""
     while True:
         try:
             line = term.ask(client.prompt())
         except EOFError:
             return 0
+
+        if client.disconnected:
+            term.write("Disconnected from the server.")
+            return 1
 
         name = line.strip().upper()
         if not name:
@@ -247,7 +318,8 @@ def run_terminal(client: Client, term: Terminal) -> int:
             continue
 
         try:
-            handler(client, term)
+            with client.exclusive():
+                handler(client, term)
         except (ConnectionError, OSError, ValueError) as error:
             term.write(f"Connection to server lost: {error}")
             return 1

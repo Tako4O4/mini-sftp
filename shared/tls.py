@@ -1,9 +1,66 @@
+import os
 import ssl
+import stat
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CERT_FILE = PROJECT_ROOT / "certs" / "server.crt"
 KEY_FILE = PROJECT_ROOT / "certs" / "server.key"
+CERT_WARNING_DAYS = 30  # Warn this long before the certificate expires
+SECONDS_PER_DAY = 24 * 60 * 60
+
+
+def _now() -> float:
+    """Current time in seconds since the epoch. Separate so tests can fake it."""
+    return time.time()
+
+
+def certificate_warnings(
+    cert_file: Path = CERT_FILE,
+    key_file: Path = KEY_FILE,
+) -> list[str]:
+    """Describe problems with the TLS files that clients will notice. Empty if none.
+
+    Checks that the certificate can be read, whether it has expired or is about
+    to, and whether the private key is readable by other users.
+    """
+    warnings = []
+
+    try:
+        # Private but long-standing helper: parses a PEM certificate file.
+        info = ssl._ssl._test_decode_cert(str(cert_file))  # type: ignore[attr-defined]
+        expires = ssl.cert_time_to_seconds(info["notAfter"])
+    except (OSError, ValueError, KeyError, ssl.SSLError) as error:
+        warnings.append(f"Cannot read certificate {cert_file}: {error}")
+        expires = None
+
+    if expires is not None:
+        remaining = expires - _now()
+        if remaining <= 0:
+            warnings.append(
+                f"Certificate {cert_file} EXPIRED on {info['notAfter']}. "
+                "Clients will refuse to connect. Generate a new certificate."
+            )
+        elif remaining < CERT_WARNING_DAYS * SECONDS_PER_DAY:
+            days = int(remaining // SECONDS_PER_DAY)
+            warnings.append(
+                f"Certificate {cert_file} expires in {days} day(s) "
+                f"({info['notAfter']}). Generate a new certificate soon."
+            )
+
+    try:
+        mode = stat.S_IMODE(os.stat(key_file).st_mode)
+    except OSError as error:
+        warnings.append(f"Cannot read private key {key_file}: {error}")
+    else:
+        if mode & (stat.S_IRGRP | stat.S_IROTH | stat.S_IWGRP | stat.S_IWOTH):
+            warnings.append(
+                f"Private key {key_file} is accessible to other users "
+                f"(mode {mode:o}). Run: chmod 600 {key_file}"
+            )
+
+    return warnings
 
 
 def create_server_context(
