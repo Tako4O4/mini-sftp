@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import socket
+import threading
 from pathlib import Path
 
 from server.auth import USERNAME_PATTERN
@@ -14,7 +15,17 @@ PARTIAL_SUFFIX = ".part"  # Unfinished uploads; hidden from LIST
 MAX_LIST_ENTRIES = 1000  # Keeps a LIST response well under the 1 MB message limit
 MAX_FILENAME_LENGTH = 255
 MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MiB per file
+USER_QUOTA_BYTES = 200 * 1024 * 1024  # Total stored bytes allowed per user
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+# Bytes promised to uploads still in progress, per user directory. Guarded by
+# _quota_lock so two simultaneous uploads cannot both pass the same check.
+_quota_lock = threading.Lock()
+_reserved_bytes: dict[str, int] = {}
+
+
+class QuotaExceeded(ValueError):
+    """An upload would take the user over USER_QUOTA_BYTES."""
 
 
 def user_files_dir(db_path, username: str, create: bool = False) -> Path:
@@ -53,6 +64,63 @@ def list_files(directory: Path) -> dict:
         files.append({"name": name, "size": size})
 
     return {"status": "OK", "files": files}
+
+
+def stored_bytes(directory: Path) -> int:
+    """Total size of a user's finished files."""
+    return sum(size for _, size in iter_regular_files(directory))
+
+
+def _would_exceed_quota(directory: Path, name: str, size: int) -> bool:
+    """True if storing `name` with `size` bytes would pass USER_QUOTA_BYTES.
+
+    Caller must hold _quota_lock. Overwriting a file only adds the size difference.
+    Bytes reserved by other uploads in progress count as used.
+    """
+    path = directory / name
+    replaced = path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+    used = stored_bytes(directory) + _reserved_bytes.get(str(directory.resolve()), 0)
+    return used - replaced + size > USER_QUOTA_BYTES
+
+
+def check_quota(directory: Path, name: str, size: int) -> None:
+    """Raise QuotaExceeded if the upload would not fit. Reserves nothing."""
+    with _quota_lock:
+        if _would_exceed_quota(directory, name, size):
+            raise QuotaExceeded(f"Quota exceeded: limit is {USER_QUOTA_BYTES} bytes")
+
+
+def reserve_quota(directory: Path, name: str, size: int) -> None:
+    """Check the quota and, if it fits, hold `size` bytes until release_quota."""
+    key = str(directory.resolve())
+    with _quota_lock:
+        if _would_exceed_quota(directory, name, size):
+            raise QuotaExceeded(f"Quota exceeded: limit is {USER_QUOTA_BYTES} bytes")
+        _reserved_bytes[key] = _reserved_bytes.get(key, 0) + size
+
+
+def release_quota(directory: Path, size: int) -> None:
+    """Give back bytes held by reserve_quota. Call once the upload is finished."""
+    key = str(directory.resolve())
+    with _quota_lock:
+        remaining = _reserved_bytes.get(key, 0) - size
+        if remaining > 0:
+            _reserved_bytes[key] = remaining
+        else:
+            _reserved_bytes.pop(key, None)
+
+
+def discard_upload_data(connection: socket.socket, size: int) -> None:
+    """Read and throw away the data frames of an upload that was refused.
+
+    Keeps the connection in step with the client, which sends the data after READY.
+    """
+    received = 0
+    while received < size:
+        chunk = receive_bytes(connection)
+        if not chunk or received + len(chunk) > size:
+            raise ValueError("Upload data does not match the declared size")
+        received += len(chunk)
 
 
 def delete_user_file(directory: Path, name) -> None:

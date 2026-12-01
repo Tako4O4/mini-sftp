@@ -5,6 +5,7 @@ __pycache__/
 
 # Local application data
 /data/
+mini-sftp_downloads/
 
 # Development TLS certificates and private keys
 /certs/

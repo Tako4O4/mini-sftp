@@ -1,10 +1,23 @@
 import json
+import select
 import socket
 import struct
 
 HEADER_SIZE = 4  # Size of the header in bytes (4 bytes for a 32-bit integer)
 MAX_MESSAGE_SIZE = 1024 * 1024  # 1 MB
 MAX_CHUNK_SIZE = 64 * 1024  # Largest file-data frame: 64 KiB
+
+
+def wait_for_data(connection: socket.socket, timeout: float) -> bool:
+    """True if bytes can be read now, including bytes TLS has already buffered.
+
+    Waits up to `timeout` seconds. Raises OSError if the socket is closed.
+    """
+    pending = getattr(connection, "pending", None)  # Only TLS sockets have this
+    if pending is not None and pending() > 0:
+        return True
+    ready, _, _ = select.select([connection], [], [], timeout)
+    return bool(ready)
 
 
 def receive_exactly(connection: socket.socket, size: int) -> bytes:

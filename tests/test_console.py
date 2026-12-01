@@ -130,7 +130,7 @@ def _console(db_path, commands):
 def test_console_lists_users_and_files(tmp_path):
     db_path = _setup(tmp_path)
 
-    output = _console(db_path, ["users", "files", "exit"])
+    output = _console(db_path, ["users", "files"])
 
     assert output[1:3] == ["Alice", "Bob"]
     assert "Alice:" in output
@@ -143,7 +143,7 @@ def test_console_lists_users_and_files(tmp_path):
 def test_console_files_for_one_user(tmp_path):
     db_path = _setup(tmp_path)
 
-    output = _console(db_path, ["files Bob", "files Nobody", "exit"])
+    output = _console(db_path, ["files Bob", "files Nobody"])
 
     assert output[1] == "Bob:"
     assert output[2].endswith("2  b.txt")
@@ -161,7 +161,6 @@ def test_console_delete_handles_spaces_and_errors(tmp_path):
             "delete Nobody x.txt",
             "delete Bob",
             "delete Bob ../Alice/a.txt",
-            "exit",
         ],
     )
 
@@ -176,6 +175,69 @@ def test_console_delete_handles_spaces_and_errors(tmp_path):
 def test_console_unknown_command_and_end_of_input(tmp_path):
     db_path = _setup(tmp_path)
 
-    output = _console(db_path, ["frobnicate"])  # input ends without `exit`
+    output = _console(db_path, ["frobnicate"])  # input ends without `shutdown`
 
     assert "Unknown command: frobnicate. Type help for commands." in output
+
+
+def test_shutdown_needs_yes_to_confirm(tmp_path):
+    db_path = _setup(tmp_path)
+    called = []
+    output = []
+    run_console(
+        db_path,
+        ask=_script(["shutdown", "no", "users"]),
+        write=output.append,
+        on_shutdown=lambda: called.append(True),
+    )
+    assert called == []
+    assert "Shutdown cancelled." in output
+    assert "Alice" in output  # console kept running after the cancel
+
+
+def test_shutdown_confirmed_calls_callback_and_stops(tmp_path):
+    db_path = _setup(tmp_path)
+    called = []
+    output = []
+    run_console(
+        db_path,
+        ask=_script(["shutdown", "yes", "users"]),
+        write=output.append,
+        on_shutdown=lambda: called.append(True),
+    )
+    assert called == [True]
+    assert "Shutting down the server..." in output
+    assert "Alice" not in output
+
+
+def test_shutdown_cancelled_when_input_ends_at_confirmation(tmp_path):
+    db_path = _setup(tmp_path)
+    called = []
+    output = []
+    run_console(
+        db_path,
+        ask=_script(["shutdown"]),  # input closes at the confirmation prompt
+        write=output.append,
+        on_shutdown=lambda: called.append(True),
+    )
+    assert called == []
+    assert "Shutdown cancelled." in output
+
+
+def _script(lines):
+    """An `ask` that returns the scripted lines, then reports end of input."""
+    remaining = iter(lines)
+
+    def ask(prompt):
+        try:
+            return next(remaining)
+        except StopIteration:
+            raise EOFError from None
+
+    return ask
+
+
+def test_exit_is_no_longer_a_command(tmp_path):
+    db_path = _setup(tmp_path)
+    output = _console(db_path, ["exit"])
+    assert "Unknown command: exit. Type help for commands." in output

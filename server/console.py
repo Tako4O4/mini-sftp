@@ -15,7 +15,7 @@ HELP_TEXT = """Server console commands:
   files [user]             list files of one user, or of every user
   delete <user> <file>     delete one file belonging to a user
   help                     show this list
-  exit                     close the console (the server keeps running)"""
+  shutdown                 stop the server and disconnect all clients (asks first)"""
 
 
 def format_files(db_path, username: str) -> list[str]:
@@ -32,8 +32,13 @@ def run_console(
     db_path=DEFAULT_DB,
     ask: Callable[[str], str] = input,
     write: Callable[[str], None] = print,
+    on_shutdown: Callable[[], None] | None = None,
 ) -> None:
-    """Read and run console commands until `exit` or end of input."""
+    """Run console commands until `shutdown` is confirmed or input ends.
+
+    Ending input (Ctrl-D) only closes the console; the server keeps running.
+    `on_shutdown` is called once, after the user confirms `shutdown`.
+    """
     write("Server console. Type help for commands.")
 
     while True:
@@ -48,7 +53,20 @@ def run_console(
             continue
         command = parts[0].lower()
 
-        if command == "exit":
+        if command == "shutdown":
+            try:
+                answer = ask(
+                    "Shut down the server and disconnect all clients? "
+                    "Type yes to confirm: "
+                )
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() != "yes":
+                write("Shutdown cancelled.")
+                continue
+            write("Shutting down the server...")
+            if on_shutdown is not None:
+                on_shutdown()
             return
 
         if command == "help":

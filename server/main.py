@@ -1,23 +1,29 @@
 import socket
 import ssl
+import time
 from dataclasses import dataclass
-from threading import Thread
+from threading import Event, Lock, Thread
 
 from server.auth import DEFAULT_DB, create_user, verify_password
 from server.console import run_console
 from server.ratelimit import LoginLimiter
 from server.storage import (
+    QuotaExceeded,
+    check_quota,
     delete_user_file,
     describe_file,
+    discard_upload_data,
     find_user_file,
     list_files,
     receive_upload,
+    release_quota,
+    reserve_quota,
     send_file_data,
     user_files_dir,
     validate_upload_request,
 )
-from shared.protocol import receive_message, send_message
-from shared.tls import create_server_context
+from shared.protocol import receive_message, send_message, wait_for_data
+from shared.tls import certificate_warnings, create_server_context
 
 HOST = "127.0.0.1"
 PORT = 5000
@@ -112,10 +118,16 @@ def handle_list(session: Session, db_path) -> dict:
     return list_files(directory)
 
 
-def handle_upload_header(message: dict) -> dict:
-    """Check an UPLOAD header. READY tells the client to send the file data."""
+def handle_upload_header(message: dict, session: Session, db_path) -> dict:
+    """Check an UPLOAD header. READY tells the client to send the file data.
+
+    This early quota check spares the client a useless transfer. finish_upload
+    checks again, because another upload may use the space first.
+    """
     try:
-        validate_upload_request(message)
+        name, size, _ = validate_upload_request(message)
+        directory = user_files_dir(db_path, session.username, create=True)
+        check_quota(directory, name, size)
     except ValueError as error:
         return {"status": "ERROR", "response": str(error)}
     return {"status": "READY", "response": "Send the file data"}
@@ -125,7 +137,19 @@ def finish_upload(connection: socket.socket, session: Session, request, db_path)
     """Receive the file data for an UPLOAD that was accepted with READY."""
     name, size, digest = validate_upload_request(request)
     directory = user_files_dir(db_path, session.username, create=True)
-    return receive_upload(connection, directory, name, size, digest)
+
+    try:
+        reserve_quota(directory, name, size)
+    except QuotaExceeded as error:
+        # The client has already started sending data. Read it so the
+        # connection stays in step, then refuse.
+        discard_upload_data(connection, size)
+        return {"status": "ERROR", "response": str(error)}
+
+    try:
+        return receive_upload(connection, directory, name, size, digest)
+    finally:
+        release_quota(directory, size)
 
 
 def handle_delete(message: dict, session: Session, db_path) -> dict:
@@ -206,7 +230,7 @@ def handle_command(
         return handle_list(session, db_path)
 
     if command == "UPLOAD":
-        return handle_upload_header(message)
+        return handle_upload_header(message, session, db_path)
 
     if command == "DOWNLOAD":
         return handle_download_header(message, session, db_path)
@@ -286,12 +310,48 @@ def command_detail(request: dict) -> str:
     return ""
 
 
+SHUTDOWN_NOTICE = "Server is shutting down. You have been disconnected."
+POLL_INTERVAL = 1.0  # How often an idle connection checks for a shutdown
+
+
+def wait_for_request(connection: socket.socket) -> str:
+    """Wait for the client to send a request, checking for shutdown while waiting.
+
+    Returns "ready", "shutdown" or "idle". Polling keeps the connection's read side
+    open, so the handler can still send its shutdown notice over TLS.
+    """
+    waited = 0.0
+    while True:
+        if SHUTDOWN.is_set():
+            return "shutdown"
+        if wait_for_data(connection, POLL_INTERVAL):
+            return "ready"
+        waited += POLL_INTERVAL
+        if waited >= IDLE_TIMEOUT:
+            return "idle"
+
+
+def notify_shutdown(connection: socket.socket) -> None:
+    """Tell a client the server is going away. Best effort: it may already be gone."""
+    try:
+        send_message(connection, {"status": "SHUTDOWN", "response": SHUTDOWN_NOTICE})
+    except OSError:
+        pass
+
+
 def handle_client(connection: socket.socket, db_path=DEFAULT_DB, address=None) -> None:
     """Handle requests on one connection until the client closes it."""
     session = Session(ip=address[0] if address else None)
 
     try:
         while True:
+            state = wait_for_request(connection)
+            if state == "shutdown":
+                notify_shutdown(connection)
+                return
+            if state == "idle":
+                raise TimeoutError("Client was idle too long")
+
             try:
                 request = receive_message(connection)
             except ConnectionError:
@@ -322,6 +382,44 @@ def handle_client(connection: socket.socket, db_path=DEFAULT_DB, address=None) -
         print(f"Client {source_label(address, session)} disconnected", flush=True)
 
 
+# Set by the operator console's `shutdown` command to stop accepting clients.
+SHUTDOWN = Event()
+SHUTDOWN_GRACE = 5  # Seconds clients get to finish after shutdown starts
+
+# Live client connections, so a shutdown can close them. Guarded by _connections_lock.
+_connections: set[ssl.SSLSocket] = set()
+_connections_lock = Lock()
+
+
+def close_all_connections() -> int:
+    """Tell every live client the server is stopping, then disconnect them.
+
+    Each handler notices within POLL_INTERVAL, sends its notice and exits. Clients
+    still connected after SHUTDOWN_GRACE seconds are cut off. Returns how many
+    clients were connected when shutdown started.
+    """
+    SHUTDOWN.set()
+    with _connections_lock:
+        live = list(_connections)
+
+    deadline = time.monotonic() + SHUTDOWN_GRACE
+    while time.monotonic() < deadline:
+        with _connections_lock:
+            if not _connections:
+                return len(live)
+        time.sleep(0.05)
+
+    with _connections_lock:
+        stragglers = list(_connections)
+    for connection in stragglers:
+        try:
+            # Plain socket call, bypassing TLS, to force the stuck handler to stop.
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
+        except OSError:
+            pass  # Already closed
+    return len(live)
+
+
 def serve_connection(
     connection: socket.socket, address, tls_context: ssl.SSLContext
 ) -> None:
@@ -339,17 +437,31 @@ def serve_connection(
                     f"{secure_connection.version()}",
                     flush=True,
                 )
-                handle_client(secure_connection, address=address)
+                with _connections_lock:
+                    _connections.add(secure_connection)
+                try:
+                    handle_client(secure_connection, address=address)
+                finally:
+                    with _connections_lock:
+                        _connections.discard(secure_connection)
         except (ssl.SSLError, ConnectionError, OSError, ValueError) as error:
             print(f"Error handling client {address}: {error}", flush=True)
 
 
-def serve(server: socket.socket, tls_context: ssl.SSLContext) -> None:
-    """Accept clients forever, serving each one in a separate thread."""
-    while True:
-        connection, address = server.accept()
-        print(f"Client connected from {address}", flush=True)
+def serve(
+    server: socket.socket, tls_context: ssl.SSLContext, stop: Event = SHUTDOWN
+) -> None:
+    """Accept clients, each in its own thread, until `stop` is set.
 
+    The listening socket must have a timeout so the loop can notice `stop`.
+    """
+    while not stop.is_set():
+        try:
+            connection, address = server.accept()
+        except TimeoutError:
+            continue
+
+        print(f"Client connected from {address}", flush=True)
         Thread(
             target=serve_connection,
             args=(connection, address, tls_context),
@@ -358,15 +470,28 @@ def serve(server: socket.socket, tls_context: ssl.SSLContext) -> None:
 
 
 def main() -> None:
+    for warning in certificate_warnings():
+        print(f"WARNING: {warning}", flush=True)
+
     tls_context = create_server_context()
 
-    # The operator console runs beside the accept loop. Closing it with `exit`
-    # does not stop the server; Ctrl-C does.
-    Thread(target=run_console, daemon=True).start()
+    # The operator console runs beside the accept loop. Its `shutdown` command
+    # (after confirmation) sets SHUTDOWN; Ctrl-C also stops the server.
+    Thread(
+        target=run_console, kwargs={"on_shutdown": SHUTDOWN.set}, daemon=True
+    ).start()
 
     with socket.create_server((HOST, PORT)) as server:
+        server.settimeout(1)  # Lets serve() check SHUTDOWN once a second
         print(f"Secure server listening on {HOST}:{PORT}", flush=True)
-        serve(server, tls_context)
+        try:
+            serve(server, tls_context)
+        finally:
+            disconnected = close_all_connections()
+            print(
+                f"Server shut down. Disconnected {disconnected} client(s).",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
