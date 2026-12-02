@@ -1,3 +1,4 @@
+import signal
 import socket
 import ssl
 import time
@@ -24,7 +25,7 @@ from server.storage import (
     user_files_dir,
     validate_upload_request,
 )
-from shared.config import HOST, IDLE_TIMEOUT, PORT
+from shared.config import BIND_HOST, IDLE_TIMEOUT, PORT
 from shared.protocol import receive_message, send_message, wait_for_data
 from shared.tls import certificate_warnings, create_server_context
 
@@ -508,9 +509,13 @@ def main() -> None:
         target=run_console, kwargs={"on_shutdown": SHUTDOWN.set}, daemon=True
     ).start()
 
-    with socket.create_server((HOST, PORT)) as server:
+    # `docker stop` and systemd send SIGTERM. Treat it like the console's shutdown,
+    # so connected clients are told and the server exits cleanly.
+    signal.signal(signal.SIGTERM, lambda signum, frame: SHUTDOWN.set())
+
+    with socket.create_server((BIND_HOST, PORT)) as server:
         server.settimeout(1)  # Lets serve() check SHUTDOWN once a second
-        print(f"Secure server listening on {HOST}:{PORT}", flush=True)
+        print(f"Secure server listening on {BIND_HOST}:{PORT}", flush=True)
         try:
             serve(server, tls_context)
         finally:

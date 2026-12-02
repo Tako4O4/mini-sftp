@@ -1,0 +1,13 @@
+# Keep the build context small and free of local data and secrets.
+.git
+.github
+.venv
+.pytest_cache
+.ruff_cache
+**/__pycache__
+data
+certs
+downloads
+mini-sftp_downloads
+tests
+*.md

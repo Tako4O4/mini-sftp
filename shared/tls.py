@@ -48,11 +48,14 @@ def certificate_warnings(
                 f"({info['notAfter']}). Generate a new certificate soon."
             )
 
+    # Unix permission bits mean nothing on Windows, so only check them elsewhere.
     try:
         mode = stat.S_IMODE(os.stat(key_file).st_mode)
     except OSError as error:
         warnings.append(f"Cannot read private key {key_file}: {error}")
     else:
+        if os.name == "nt":
+            return warnings
         if mode & (stat.S_IRGRP | stat.S_IROTH | stat.S_IWGRP | stat.S_IWOTH):
             warnings.append(
                 f"Private key {key_file} is accessible to other users "
@@ -70,6 +73,10 @@ def create_server_context(
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    # TLS 1.3 servers send session tickets right after the handshake. They are not
+    # protocol messages, but they make the socket look readable, which confuses the
+    # client's idle watcher. Clients gain nothing from them here, so turn them off.
+    context.num_tickets = 0
     return context
 
 

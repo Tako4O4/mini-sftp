@@ -1,0 +1,45 @@
+# Start the server:        docker compose up --build
+# Operator console:         docker compose attach server
+# Run the client:           ./client.sh   (copies downloads to ./downloads)
+# Stop everything:          docker compose down        (add -v to also delete data)
+
+services:
+  server:
+    build: .
+    image: mini-sftp
+    ports:
+      - "5000:5000"
+    volumes:
+      - mini-sftp-data:/app/data
+      - mini-sftp-certs:/app/certs
+    stdin_open: true   # keeps the operator console's input open
+    tty: true
+    restart: unless-stopped
+    healthcheck:
+      # Healthy once the certificate exists, which means the server has started.
+      test: ["CMD", "test", "-s", "/app/certs/server.crt"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  client:
+    build: .
+    image: mini-sftp
+    profiles: ["client"]   # not started by `docker compose up`
+    entrypoint: ["python", "-m", "client.main"]
+    working_dir: /downloads   # downloads are copied to ./downloads by client.sh
+    environment:
+      MINI_SFTP_SERVER_HOST: server
+      MINI_SFTP_SERVER_NAME: server
+      MINI_SFTP_CERT_DIR: /app/certs
+    volumes:
+      - mini-sftp-certs:/app/certs:ro
+      - mini-sftp-downloads:/downloads
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  mini-sftp-data:
+  mini-sftp-certs:
+  mini-sftp-downloads:

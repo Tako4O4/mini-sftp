@@ -8,8 +8,8 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 
 from shared.config import (
+    CONNECT_HOST,
     DOWNLOAD_DIR_NAME,
-    HOST,
     PORT,
     REQUEST_TIMEOUT,
     SERVER_NAME,
@@ -198,6 +198,14 @@ def cmd_download(client: Client, term: Terminal) -> None:
     destination = download_destination(term.ask(f"Save as [{default}]: "), name)
     part_path = destination.with_name(destination.name + ".part")
 
+    # Check the save folder before asking the server, so a local problem does not
+    # leave the server waiting for us to read data.
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        term.write(f"Cannot save to {destination.parent}: {error}")
+        return
+
     # Ask for the rest of the file: the server resumes from the bytes we already have.
     have = part_path.stat().st_size if part_path.is_file() else 0
     response = client.request({"command": "DOWNLOAD", "name": name, "offset": have})
@@ -208,7 +216,6 @@ def cmd_download(client: Client, term: Terminal) -> None:
     size = response["size"]
     expected = response["sha256"]
     offset = response.get("offset", 0)  # 0 if the server decided to start over
-    destination.parent.mkdir(parents=True, exist_ok=True)
 
     digest = hashlib.sha256()
     try:
@@ -348,9 +355,11 @@ def main() -> int:
     tls_context = create_client_context()
 
     try:
-        raw_connection = socket.create_connection((HOST, PORT), timeout=REQUEST_TIMEOUT)
+        raw_connection = socket.create_connection(
+            (CONNECT_HOST, PORT), timeout=REQUEST_TIMEOUT
+        )
     except OSError as error:
-        print(f"Could not connect to {HOST}:{PORT}: {error}")
+        print(f"Could not connect to {CONNECT_HOST}:{PORT}: {error}")
         return 1
 
     with raw_connection:
